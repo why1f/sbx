@@ -1,13 +1,15 @@
 """Build optional agent/kernel combinations without committing dependency changes."""
 import argparse
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import tomllib
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -58,13 +60,20 @@ class GitHub:
             headers["Content-Type"] = "application/octet-stream" if binary else "application/json"
             if not binary:
                 data = json.dumps(data).encode()
-        try:
-            with urlopen(Request(url, data=data, headers=headers, method=method), timeout=180) as response:
-                return json.load(response)
-        except HTTPError as exc:
-            if missing and exc.code == 404:
-                return None
-            raise RuntimeError(f"GitHub request failed: HTTP {exc.code} ({method})") from exc
+        for attempt in range(3):
+            try:
+                with urlopen(Request(url, data=data, headers=headers, method=method), timeout=180) as response:
+                    return json.load(response)
+            except HTTPError as exc:
+                exc.close()
+                if missing and exc.code == 404:
+                    return None
+                if method != "GET" or exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                    raise RuntimeError(f"GitHub request failed: HTTP {exc.code} ({method})") from exc
+            except (IncompleteRead, URLError, TimeoutError, ConnectionError):
+                if method != "GET" or attempt == 2:
+                    raise
+            time.sleep(2 ** attempt)
 
     def release(self, repository, tag):
         return self.request(f"/repos/{repository}/releases/tags/{quote(tag, safe='')}", missing=True)

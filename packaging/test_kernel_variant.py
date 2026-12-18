@@ -1,9 +1,12 @@
 import copy
+from http.client import IncompleteRead
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
 import kernel_variant as kv
 
@@ -61,6 +64,44 @@ class FakeGitHub:
 
 
 class KernelBuildTests(unittest.TestCase):
+    def test_github_get_recovers_from_truncated_response(self):
+        interrupted = MagicMock()
+        interrupted.__enter__.return_value.read.side_effect = IncompleteRead(b"", 27681873)
+        with patch.object(kv, "urlopen", side_effect=[interrupted, io.BytesIO(b'{"ok": true}')]) as request, \
+                patch.object(kv.time, "sleep") as sleep:
+            self.assertEqual(kv.GitHub("why1f/sbx").request("/repos/SagerNet/sing-box/releases"), {"ok": True})
+        self.assertEqual(request.call_count, 2)
+        interrupted.__exit__.assert_called_once()
+        sleep.assert_called_once_with(1)
+
+    def test_github_get_retries_transient_errors_with_a_limit(self):
+        for error in (URLError("connection lost"), TimeoutError(), ConnectionResetError(),
+                      HTTPError("https://api.github.com/", 503, "Unavailable", {}, None)):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(kv, "urlopen", side_effect=error) as request, \
+                    patch.object(kv.time, "sleep") as sleep:
+                with self.assertRaises((URLError, TimeoutError, ConnectionError, RuntimeError)):
+                    kv.GitHub("why1f/sbx").request("/repos/why1f/sbx/releases")
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+    def test_github_does_not_retry_writes_or_permanent_http_errors(self):
+        for method, error in (("POST", IncompleteRead(b"", 1)),
+                              ("PATCH", HTTPError("https://api.github.com/", 503, "Unavailable", {}, None)),
+                              ("GET", HTTPError("https://api.github.com/", 403, "Forbidden", {}, None))):
+            with self.subTest(method=method, error=type(error).__name__), \
+                    patch.object(kv, "urlopen", side_effect=error) as request, \
+                    patch.object(kv.time, "sleep") as sleep:
+                with self.assertRaises((IncompleteRead, RuntimeError)):
+                    kv.GitHub("why1f/sbx").request("/repos/why1f/sbx/releases", method)
+                request.assert_called_once()
+                sleep.assert_not_called()
+        with patch.object(kv, "urlopen", side_effect=HTTPError("https://api.github.com/", 404, "Missing", {}, None)) as request, \
+                patch.object(kv.time, "sleep") as sleep:
+            self.assertIsNone(kv.GitHub("why1f/sbx").release("why1f/sbx", "missing"))
+            request.assert_called_once()
+            sleep.assert_not_called()
+
     def test_new_official_agent_release_changes_the_base_and_variant_name(self):
         api = FakeGitHub()
         before = kv.resolve(api, "stable", "1.14.4")
